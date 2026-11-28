@@ -1,0 +1,26 @@
+{{! keepachangelog.hbs — Keep a Changelog layout (https://keepachangelog.com).
+     Expected context:
+       title        – document title (e.g. "Changelog")
+       description – optional intro paragraph
+       releases    – array of { version, date, sections, compare_url? }
+       sections    – array of { title, messages } using Keep a Changelog
+                     categories (Added, Changed, Deprecated, Removed, Fixed, Security)
+       messages    – array of { text, ... }
+       links       – optional array of { label, url } rendered as reference links
+       footer      – optional footer text }}
+# {{title}}
+
+{{#if description}}{{description}}
+
+{{/if}}{{#each releases}}## [{{version}}]{{#if date}} - {{date}}{{/if}}
+
+{{#each sections}}{{#if title}}### {{title}}
+
+{{/if}}{{#each messages}}- {{text}}
+{{/each}}
+{{/each}}{{#if compare_url}}[{{version}}]: {{compare_url}}
+{{/if}}{{/each}}{{#if links}}
+{{#each links}}[{{label}}]: {{url}}
+{{/each}}{{/if}}{{#if footer}}
+{{footer}}
+{{/if}}

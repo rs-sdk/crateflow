@@ -1,0 +1,14 @@
+{{! changelog-compact.hbs — compact changelog layout.
+     Expected context:
+       title     – optional document title
+       releases  – array of { version, date, sections }
+       sections  – array of { title, messages }
+       messages  – array of { text, ... } }}
+{{#if title}}# {{title}}
+
+{{/if}}{{#each releases}}## {{version}}{{#if date}} ({{date}}){{/if}}
+
+{{#each sections}}{{#if title}}### {{title}}
+
+{{/if}}{{#each messages}}- {{text}}
+{{/each}}{{/each}}{{/each}}
