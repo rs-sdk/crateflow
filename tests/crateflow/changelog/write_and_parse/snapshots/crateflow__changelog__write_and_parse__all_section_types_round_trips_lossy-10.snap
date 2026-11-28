@@ -1,0 +1,5 @@
+---
+source: tests/crateflow/changelog/write_and_parse/mod.rs
+expression: buf
+---
+
