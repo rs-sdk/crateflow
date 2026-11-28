@@ -1,0 +1,88 @@
+[package]
+name = "crateflow"
+version = "0.1.0"
+authors = ["RS SDK <infosulaimanbd@gmail.com>"]
+repository = "https://github.com/rs-sdk/crateflow"
+description = "Cargo subcommand for fearlessly releasing crates in workspaces."
+license = "MIT OR Apache-2.0"
+edition = "2021"
+categories = ["development-tools::cargo-plugins"]
+keywords = ["cargo"]
+include = ["src/**/*", "README.md", "CHANGELOG.md", "LICENSE-*"]
+
+[lib]
+name = "cargo_crateflow"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crateflow"
+path = "src/cli/main-crateflow.rs"
+test = false
+
+[[bin]]
+name = "cargo-crateflow"
+path = "src/cli/main-crateflow.rs"
+test = false
+
+[[bin]]
+name = "cargo-changelog"
+path = "src/cli/main-changelog.rs"
+test = false
+
+[[bin]]
+name = "cargo-api-check"
+path = "src/cli/main-api-check.rs"
+test = false
+
+[features]
+cache-efficiency-debug = ["gix/cache-efficiency-debug"]
+allow-emoji = ["unicode-properties"]
+
+[dependencies]
+gix = { version = "0.91.0", default-features = false, features = [
+    "anyhow",
+    "command",
+    "max-performance",
+    "interrupt",
+    "index",
+    "sha1",
+    "status",
+] }
+anyhow = "1.0.103"
+clap = { version = "4.6.1", features = ["derive", "cargo"] }
+env_logger = { version = "0.11.11", default-features = false, features = [
+    "humantime",
+    "auto-color",
+] }
+cargo_metadata = "0.23.1"
+log = "0.4.33"
+toml_edit = "0.25"
+flate2 = "1.1"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3.27.0"
+semver = "1.0.28"
+crates-index = { version = "4.0.0", default-features = false, features = [
+    "sparse",
+] }
+reqwest = { version = "0.13.4", default-features = false, features = [
+    "blocking",
+    "gzip",
+    "http2",
+    "native-tls",
+] }
+cargo_toml = "1.0.0"
+winnow = "1.0.4"
+git-conventional = "1.1.0"
+jiff = "0.2.32"
+serde_json = "1.0.150"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+bitflags = "2"
+unicode-properties = { version = "0.1.4", optional = true, features = [
+    "emoji",
+], default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+insta = "1.48.0"
+gix-testtools = "0.23.0"
+testing_logger = "0.1.1"

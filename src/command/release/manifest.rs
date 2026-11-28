@@ -1,0 +1,830 @@
+use std::{
+    borrow::Cow,
+    collections::{btree_map::Entry, BTreeMap},
+    io::Write,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use anyhow::{bail, Context as ContextTrait};
+use cargo_metadata::Package;
+use gix::{lock::File, Id};
+use semver::{Version, VersionReq};
+
+use super::{cargo, git, Context, Options};
+use crate::{
+    changelog,
+    changelog::{write::Linkables, Section},
+    traverse::Dependency,
+    utils::{names_and_versions, try_to_published_crate_and_new_version, version_req_unset_or_default, will},
+    version, ChangeLog,
+};
+
+pub struct Outcome<'repo, 'meta> {
+    pub commit_id: Option<Id<'repo>>,
+    pub section_by_package: BTreeMap<&'meta str, changelog::Section>,
+}
+
+pub(in crate::command::release_impl) fn edit_version_and_fixup_dependent_crates_and_handle_changelog<'repo, 'meta>(
+    crates: &[Dependency<'meta>],
+    opts: Options,
+    ctx: &'repo Context,
+) -> anyhow::Result<Option<Outcome<'repo, 'meta>>> {
+    let Options { dry_run, changelog, .. } = opts;
+    let crates_and_versions_to_be_published: Vec<_> = crates
+        .iter()
+        .filter_map(try_to_published_crate_and_new_version)
+        .collect();
+    let GatherOutcome {
+        pending_changelogs,
+        mut locks_by_manifest_path,
+        changelog_ids_with_statistical_segments_only,
+        changelog_ids_probably_lacking_user_edits,
+        release_section_by_publishee,
+        mut made_change,
+    } = changelog
+        .then(|| gather_changelog_data(ctx, &crates_and_versions_to_be_published, opts.clone()))
+        .transpose()?
+        .unwrap_or_default();
+
+    let crates_with_version_change: BTreeMap<_, _> = crates
+        .iter()
+        .filter_map(|c| c.mode.version_adjustment_bump().map(|b| (c.package, &b.next_release)))
+        .map(|(package, version)| Ok((std::fs::canonicalize(&package.manifest_path)?, (package, version))))
+        .collect::<std::io::Result<_>>()?;
+    let mut manifests: BTreeMap<_, _> = crates
+        .iter()
+        .filter(|c| c.mode.manifest_will_change())
+        .map(|c| Ok((std::fs::canonicalize(&c.package.manifest_path)?, Some(c))))
+        .collect::<std::io::Result<_>>()?;
+    if !crates_with_version_change.is_empty() {
+        for path in tracked_manifest_paths(&ctx.base.repo)? {
+            manifests.entry(path).or_insert(None);
+        }
+    }
+    for (manifest_path, dependency) in manifests {
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|manifest| Ok((toml_edit::DocumentMut::from_str(&manifest)?, manifest)));
+        let (doc, manifest) = match manifest {
+            Err(err) if dependency.is_none() => {
+                log::warn!("Skipping manifest '{}': {err}", manifest_path.display());
+                continue;
+            }
+            manifest => manifest.with_context(|| format!("While reading manifest '{}'", manifest_path.display()))?,
+        };
+        let new_manifest = set_version_and_update_package_dependency(
+            // Cargo resolves relative dependencies from the manifest location, even when it is a symlink.
+            dependency.map_or(manifest_path.as_path(), |c| c.package.manifest_path.as_std_path()),
+            doc,
+            &ctx.base.meta.packages,
+            dependency.and_then(|c| c.mode.version_adjustment_bump().map(|b| &b.next_release)),
+            &crates_with_version_change,
+            opts.conservative_pre_release_version_handling,
+        )
+        .with_context(|| format!("While updating manifest '{}'", manifest_path.display()))?;
+        let changed = new_manifest.is_some();
+        if !changed && dependency.is_none() {
+            continue;
+        }
+        let new_manifest = new_manifest.as_deref().unwrap_or(&manifest);
+        let mut entry_store;
+        let lock = match locks_by_manifest_path.entry(manifest_path.clone()) {
+            Entry::Occupied(entry) => {
+                entry_store = entry;
+                entry_store.get_mut()
+            }
+            Entry::Vacant(entry) => entry.insert(
+                gix::lock::File::acquire_to_update_resource(
+                    &manifest_path,
+                    gix::lock::acquire::Fail::Immediately,
+                    None,
+                    Default::default(),
+                )
+                .map_err(anyhow::Error::from)
+                .with_context(|| {
+                    format!(
+                        "While locking manifest '{}' to update versions and dependency requirements",
+                        manifest_path.display()
+                    )
+                })?,
+            ),
+        };
+        if std::fs::read_to_string(&manifest_path)? != manifest {
+            bail!(
+                "Manifest '{}' changed while preparing the release",
+                manifest_path.display()
+            );
+        }
+        lock.write_all(new_manifest.as_bytes())?;
+        made_change |= changed;
+    }
+
+    let prepare_only_empty_changelogs =
+        !changelog_ids_with_statistical_segments_only.is_empty() && !opts.allow_empty_release_message;
+    let generated_changelogs_need_edits =
+        !changelog_ids_probably_lacking_user_edits.is_empty() && !opts.allow_fully_generated_changelogs;
+    let safety_bumped_packages = crates
+        .iter()
+        .filter_map(|c| c.mode.safety_bump().map(|b| (c.package, &b.next_release)))
+        .collect::<Vec<_>>();
+    let commit_message = generate_commit_message(
+        &crates_and_versions_to_be_published,
+        &safety_bumped_packages,
+        prepare_only_empty_changelogs || generated_changelogs_need_edits,
+        locks_by_manifest_path.len(),
+        &pending_changelogs,
+        opts.clone(),
+    );
+
+    preview_changelogs(ctx, &pending_changelogs, opts.clone())?;
+
+    let (changelog_paths, bail_message) = commit_locks_and_generate_bail_message(
+        ctx,
+        pending_changelogs,
+        locks_by_manifest_path,
+        changelog_ids_with_statistical_segments_only,
+        changelog_ids_probably_lacking_user_edits,
+        prepare_only_empty_changelogs,
+        opts.clone(),
+    )?;
+
+    let res = git::commit_changes(
+        commit_message,
+        dry_run,
+        !made_change,
+        opts.signoff,
+        &changelog_paths,
+        &ctx.base.repo,
+    )?;
+    if let Some(bail_message) = bail_message {
+        bail!(bail_message);
+    }
+
+    let stop_after_commit = if prepare_only_empty_changelogs {
+        !opts.skip_publish
+    } else {
+        generated_changelogs_need_edits
+    };
+    if dry_run && stop_after_commit {
+        return Ok(None);
+    }
+    Ok(Some(Outcome {
+        commit_id: res,
+        section_by_package: release_section_by_publishee,
+    }))
+}
+
+fn tracked_manifest_paths(repo: &gix::Repository) -> anyhow::Result<Vec<PathBuf>> {
+    use gix::index::entry::{Mode, Stage};
+
+    let workdir = repo
+        .workdir()
+        .context("Can only work in non-bare repositories")?
+        .canonicalize()?;
+    let index = repo.index_or_empty()?;
+    let mut paths = Vec::new();
+    for entry in index.entries() {
+        if !matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) || entry.stage() != Stage::Unconflicted {
+            continue;
+        }
+        let relative_path = gix::path::from_bstr(entry.path(&index))?;
+        if relative_path.file_name() != Some(std::ffi::OsStr::new("Cargo.toml")) {
+            continue;
+        }
+        let path = workdir.join(relative_path);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            continue;
+        }
+        match path.canonicalize() {
+            Ok(path) if path.starts_with(&workdir) => paths.push(path),
+            Ok(_) => {}
+            Err(err) => log::warn!("Skipping manifest '{}': {err}", path.display()),
+        }
+    }
+    Ok(paths)
+}
+
+fn commit_locks_and_generate_bail_message(
+    ctx: &Context,
+    pending_changelogs: Vec<(&Package, bool, File)>,
+    locks_by_manifest_path: BTreeMap<PathBuf, File>,
+    changelog_ids_with_statistical_segments_only: Vec<usize>,
+    changelog_ids_probably_lacking_user_edits: Vec<usize>,
+    prepare_only_empty_changelogs: bool,
+    Options {
+        dry_run,
+        skip_publish,
+        allow_fully_generated_changelogs,
+        allow_empty_release_message,
+        ..
+    }: Options,
+) -> anyhow::Result<(Vec<PathBuf>, Option<String>)> {
+    let should_write_changelog =
+        |idx: usize| !prepare_only_empty_changelogs || changelog_ids_with_statistical_segments_only.contains(&idx);
+    let mut changelog_paths = Vec::new();
+    let bail_message = if !dry_run {
+        let mut packages_whose_changelogs_need_edits = None;
+        let mut packages_which_might_be_fully_generated = None;
+        for (idx, (package, _, lock)) in pending_changelogs.into_iter().enumerate() {
+            if should_write_changelog(idx) {
+                let (path, _) = lock.commit()?;
+                changelog_paths.push(path);
+                if prepare_only_empty_changelogs {
+                    packages_whose_changelogs_need_edits
+                        .get_or_insert_with(Vec::new)
+                        .push(package);
+                }
+            } else {
+                drop(lock);
+            }
+            if changelog_ids_probably_lacking_user_edits.contains(&idx) {
+                packages_which_might_be_fully_generated
+                    .get_or_insert_with(Vec::new)
+                    .push(package);
+            }
+        }
+        for manifest_lock in locks_by_manifest_path.into_values() {
+            manifest_lock.commit()?;
+        }
+        // This is dangerous as incompatibilities can happen here, leaving the working tree dirty.
+        // For now, we leave it that way without auto-restoring originals to facilitate debugging.
+        cargo::refresh_lock_file()?;
+
+        if let Some(logs) = packages_whose_changelogs_need_edits {
+            let names_of_crates_in_need_of_changelog_entry =
+                logs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+            if skip_publish {
+                log::warn!(
+                    "Please consider creating changelog entries for crate{}: {}",
+                    if logs.len() == 1 { "" } else { "s" },
+                    names_of_crates_in_need_of_changelog_entry
+                );
+                None
+            } else {
+                Some(format!(
+                    "Write changelog entries for crate(s) {names_of_crates_in_need_of_changelog_entry} and try again"
+                ))
+            }
+        } else if let Some(packages) = packages_which_might_be_fully_generated {
+            let crate_names = packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+            (!allow_fully_generated_changelogs).then(|| {
+                format!(
+                    "{} edits by hand to avoid being entirely generated: {}",
+                    if crate_names.len() == 1 {
+                        "This changelog needs"
+                    } else {
+                        "These changelogs need"
+                    },
+                    crate_names
+                )
+            })
+        } else {
+            None
+        }
+    } else {
+        let crate_names = |ids: &[usize]| {
+            ids.iter()
+                .filter_map(|idx| {
+                    pending_changelogs.iter().enumerate().find_map(|(pidx, (p, _, _))| {
+                        if *idx == pidx {
+                            Some(p.name.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let fix_preamble = "";
+        if !changelog_ids_with_statistical_segments_only.is_empty() {
+            let crate_names = crate_names(&changelog_ids_with_statistical_segments_only);
+            let names_of_crates_that_would_need_review = crate_names.join(", ");
+            log::warn!(
+                "WOULD {message}{plural_s}: {crates}",
+                crates = names_of_crates_that_would_need_review,
+                plural_s = if changelog_ids_with_statistical_segments_only.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                message = if allow_empty_release_message {
+                    "continue despite the changelog entry being empty for crate"
+                } else if skip_publish {
+                    "ask for review after commit as the changelog entry is empty for crate"
+                } else {
+                    "stop release after commit as the changelog entry is empty for crate"
+                },
+            );
+            if !allow_empty_release_message {
+                log::warn!(
+                    "To fix the changelog manually, run: cargo changelog --write {}",
+                    ctx.base.crate_names.join(" ")
+                );
+            }
+        }
+        if !changelog_ids_probably_lacking_user_edits.is_empty() {
+            let crate_names = crate_names(&changelog_ids_probably_lacking_user_edits);
+            let stop_for_generated_changelogs = !prepare_only_empty_changelogs && !allow_fully_generated_changelogs;
+            log::warn!(
+                "{} likely to be fully generated from commit history or contain lower-case git-conventional headlines: {}{}",
+                if changelog_ids_probably_lacking_user_edits.len() == 1 {
+                    "This changelog is"
+                } else {
+                    "These changelogs are"
+                },
+                crate_names.join(", "),
+                if stop_for_generated_changelogs {
+                    ". Would stop after commit to allow edits."
+                } else {
+                    ""
+                }
+            );
+            if stop_for_generated_changelogs {
+                for crate_name in crate_names {
+                    log::warn!("{fix_preamble} {crate_name}");
+                }
+            }
+        }
+        changelog_paths.extend(
+            pending_changelogs
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| should_write_changelog(*idx))
+                .map(|(_, (_, _, lock))| lock.resource_path().to_owned()),
+        );
+        None
+    };
+    Ok((changelog_paths, bail_message))
+}
+
+fn preview_changelogs(
+    ctx: &Context,
+    pending_changelogs: &[(&Package, bool, File)],
+    Options { dry_run, preview, .. }: Options,
+) -> anyhow::Result<()> {
+    if !pending_changelogs.is_empty() && preview && !dry_run {
+        let additional_info =
+            "use --no-changelog-preview to disable or Ctrl-C to abort, or the 'changelog' subcommand.";
+        let changelogs_with_changes = pending_changelogs
+            .iter()
+            .filter_map(|(_, has_changes, lock)| (*has_changes).then_some(lock))
+            .collect::<Vec<_>>();
+        log::info!(
+            "About to preview {} pending changelog(s), {}",
+            changelogs_with_changes.len(),
+            additional_info
+        );
+
+        let bat = crate::bat::Support::new();
+        for (idx, lock) in changelogs_with_changes.iter().enumerate() {
+            let additional_info = format!(
+                "PREVIEW {} / {}, {}{}",
+                idx + 1,
+                changelogs_with_changes.len(),
+                if dry_run { "simplified, " } else { "" },
+                additional_info
+            );
+            bat.display_to_tty(
+                lock.lock_path(),
+                lock.resource_path().strip_prefix(ctx.base.root.to_path_buf())?,
+                additional_info,
+            )?;
+        }
+    } else if !pending_changelogs.is_empty() && preview {
+        log::info!(
+            "Up to {} changelog{} would be previewed if the --execute is set and --no-changelog-preview is unset.",
+            pending_changelogs.len(),
+            if pending_changelogs.len() == 1 { "" } else { "s" }
+        );
+    }
+    Ok(())
+}
+
+fn generate_commit_message(
+    crates_and_versions_to_be_published: &[(&Package, &Version)],
+    safety_bumped_packages: &[(&Package, &Version)],
+    preparing_changelog_edits: bool,
+    num_locks: usize,
+    pending_changelogs: &[(&Package, bool, File)],
+    Options {
+        skip_publish,
+        dry_run,
+        commit_prefix,
+        ..
+    }: Options,
+) -> String {
+    let mut message = format!(
+        "{} {}{}",
+        if preparing_changelog_edits {
+            "Adjusting changelogs prior to release of"
+        } else if skip_publish {
+            "Bump"
+        } else {
+            "Release"
+        },
+        names_and_versions(crates_and_versions_to_be_published),
+        {
+            if safety_bumped_packages.is_empty() {
+                Cow::from("")
+            } else {
+                let names_and_versions = names_and_versions(safety_bumped_packages);
+                match safety_bumped_packages.len() {
+                    1 => format!(", safety bump {names_and_versions}").into(),
+                    num_crates => {
+                        format!(", safety bump {num_crates} crates\n\nSAFETY BUMP: {names_and_versions}").into()
+                    }
+                }
+            }
+        }
+    );
+    if let Some(prefix) = commit_prefix {
+        message = format!("{prefix} {message}");
+    }
+
+    log::trace!(
+        "{} persist changes to {} manifests {}with: {:?}",
+        will(dry_run),
+        num_locks,
+        match (
+            pending_changelogs.len(),
+            pending_changelogs.iter().fold(0usize, |mut acc, (_, _, lock)| {
+                acc += usize::from(!lock.resource_path().is_file());
+                acc
+            })
+        ) {
+            (0, _) => Cow::Borrowed(""),
+            (num_logs, num_new) => format!(
+                "and {} changelogs {}",
+                num_logs,
+                match num_new {
+                    0 => Cow::Borrowed(""),
+                    num_new => format!("({num_new} new) ").into(),
+                }
+            )
+            .into(),
+        },
+        message
+    );
+    message
+}
+
+#[derive(Default)]
+pub struct GatherOutcome<'meta> {
+    pending_changelogs: Vec<(&'meta Package, bool, File)>,
+    locks_by_manifest_path: BTreeMap<PathBuf, File>,
+    /// Ids into `pending_changelogs`
+    changelog_ids_with_statistical_segments_only: Vec<usize>,
+    changelog_ids_probably_lacking_user_edits: Vec<usize>,
+    release_section_by_publishee: BTreeMap<&'meta str, Section>,
+    made_change: bool,
+}
+
+fn gather_changelog_data<'meta>(
+    ctx: &Context,
+    crates_and_versions_to_be_published: &[(&'meta Package, &Version)],
+    Options {
+        dry_run,
+        generator_segments,
+        capitalize_commit,
+        formatter,
+        ..
+    }: Options,
+) -> anyhow::Result<GatherOutcome<'meta>> {
+    let mut out = GatherOutcome::default();
+    let GatherOutcome {
+        pending_changelogs,
+        locks_by_manifest_path,
+        changelog_ids_with_statistical_segments_only,
+        changelog_ids_probably_lacking_user_edits,
+        release_section_by_publishee,
+        made_change,
+    } = &mut out;
+    let next_commit_date = crate::utils::time_to_zoned_time(crate::git::author()?.time).expect("valid time");
+    for (publishee, new_version) in crates_and_versions_to_be_published {
+        let lock = gix::lock::File::acquire(
+            &publishee.manifest_path,
+            gix::lock::acquire::Fail::Immediately,
+            None,
+            Default::default(),
+            Some(&gix::lock::acquire::resolve_symlink),
+        )
+        .map_err(anyhow::Error::from)
+        .with_context(|| {
+            format!(
+                "While locking manifest '{}' during changelog preparation for crate '{}'",
+                publishee.manifest_path, publishee.name
+            )
+        })?;
+        let previous = locks_by_manifest_path.insert(std::fs::canonicalize(&publishee.manifest_path)?, lock);
+        assert!(previous.is_none(), "publishees are unique so insertion always happens");
+        if let Some(history) = ctx.base.history.as_ref() {
+            let changelog::init::Outcome {
+                mut log,
+                state: log_init_state,
+                previous_content,
+                mut lock,
+            } = ChangeLog::for_package_with_write_lock(publishee, history, &ctx.base, generator_segments)?;
+
+            log::info!(
+                "{} {} changelog for '{}'.",
+                will(dry_run),
+                match log_init_state {
+                    changelog::init::State::Created => "create a new",
+                    changelog::init::State::Modified => "modify existing",
+                    changelog::init::State::Unchanged => "leave alone the",
+                },
+                publishee.name
+            );
+
+            let (recent_idx, recent_release_section_in_log) = log.most_recent_release_section_mut();
+            match recent_release_section_in_log {
+                changelog::Section::Release {
+                    name: name @ changelog::Version::Unreleased,
+                    date,
+                    ..
+                } => {
+                    if !log_init_state.is_modified() {
+                        log::info!(
+                            "{}: {} only change headline from 'Unreleased' to '{}'",
+                            publishee.name,
+                            will(dry_run),
+                            new_version
+                        );
+                    }
+                    *name = changelog::Version::Semantic((*new_version).to_owned());
+                    *date = Some(next_commit_date.clone());
+                    let recent_section = log.sections.remove(recent_idx);
+                    match log
+                        .sections
+                        .iter_mut()
+                        .find(|s| matches!(s, changelog::Section::Release {name: changelog::Version::Semantic(v), ..} if v == *new_version))
+                    {
+                        Some(version_section) => {
+                            version_section.merge(recent_section).with_context(|| {
+                                format!(
+                                    "Changelog generation for crate {:?} tried to merge 'Unreleased' into existing version '{}'. If these are unrelated releases, the crates.io index may be stale; retry with --update-crates-index",
+                                    publishee.name, new_version
+                                )
+                            })?;
+                        }
+                        None => log.sections.insert(recent_idx, recent_section),
+                    }
+                }
+                changelog::Section::Release {
+                    name: changelog::Version::Semantic(recent_version),
+                    date,
+                    ..
+                } => {
+                    if recent_version != *new_version {
+                        anyhow::bail!(
+                            "'{}' does not have an unreleased version, and most recent release is unexpected. Wanted {}, got {}.",
+                            publishee.name,
+                            new_version,
+                            recent_version
+                        );
+                    }
+                    *date = Some(next_commit_date.clone());
+                }
+                changelog::Section::Verbatim { .. } => unreachable!("BUG: checked in prior function"),
+            };
+            {
+                let (_, recent_release_section_in_log) = log.most_recent_release_section_mut();
+                if !recent_release_section_in_log.is_essential() {
+                    changelog_ids_with_statistical_segments_only.push(pending_changelogs.len());
+                } else if recent_release_section_in_log.is_probably_lacking_user_edits() {
+                    changelog_ids_probably_lacking_user_edits.push(pending_changelogs.len());
+                }
+            }
+            let mut write_buf = String::new();
+            log.write_to(
+                &mut write_buf,
+                if dry_run {
+                    &Linkables::AsText
+                } else {
+                    &ctx.changelog_links
+                },
+                if dry_run {
+                    changelog::write::Components::SECTION_TITLE
+                } else {
+                    changelog::write::Components::all()
+                },
+                capitalize_commit,
+            )?;
+            if let Some(formatter) = formatter.as_deref() {
+                write_buf = crate::utils::format_markdown(formatter, &write_buf)?;
+            }
+            lock.with_mut(|file| file.write_all(write_buf.as_bytes()))?;
+            let has_changes = previous_content != Some(write_buf);
+            *made_change |= has_changes;
+            pending_changelogs.push((publishee, has_changes, lock));
+            release_section_by_publishee.insert(publishee.name.as_str(), log.take_recent_release_section());
+        }
+    }
+    Ok(out)
+}
+
+fn set_version_and_update_package_dependency(
+    manifest_path: &Path,
+    mut doc: toml_edit::DocumentMut,
+    consumers: &[Package],
+    new_package_version: Option<&semver::Version>,
+    crates: &BTreeMap<PathBuf, (&Package, &semver::Version)>,
+    conservative_pre_release_version_handling: bool,
+) -> anyhow::Result<Option<String>> {
+    let package_name = doc
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| manifest_path.display().to_string());
+    let manifest_dir = manifest_path.parent().context("Manifests have a parent directory")?;
+    let mut changed = false;
+
+    if let Some(new_version) = new_package_version {
+        let new_version = new_version.to_string();
+        if doc["package"]["version"].as_str() != Some(new_version.as_str()) {
+            log::trace!(
+                "Pending '{}' manifest version update: \"{}\"",
+                package_name,
+                new_version
+            );
+            doc["package"]["version"] = toml_edit::value(new_version);
+            changed = true;
+        }
+    }
+    for (dep_table, dep_type) in find_dependency_tables(&mut doc) {
+        for (name, dependency) in dep_table.iter_mut() {
+            let Some(name_table) = dependency.as_table_like_mut() else {
+                continue;
+            };
+            let Some(path) = name_table.get("path").and_then(toml_edit::Item::as_str) else {
+                continue;
+            };
+            let Some((package, new_version, planned)) = manifest_dir
+                .join(path)
+                .join("Cargo.toml")
+                .canonicalize()
+                .ok()
+                .and_then(|path| {
+                    crates
+                        .get(&path)
+                        .map(|(package, version)| (*package, *version, true))
+                        .or_else(|| {
+                            consumers
+                                .iter()
+                                .find(|package| {
+                                    package
+                                        .manifest_path
+                                        .as_std_path()
+                                        .canonicalize()
+                                        .is_ok_and(|manifest| manifest == path)
+                                })
+                                .map(|package| (package, &package.version, false))
+                        })
+                })
+            else {
+                continue;
+            };
+            let name_to_find = name.get();
+            if name_table
+                .get("package")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or(name_to_find)
+                != package.name.as_str()
+            {
+                continue;
+            }
+            if let Some(current_version_req) = name_table.get_mut("version") {
+                let version_req = VersionReq::parse(current_version_req.as_str().with_context(|| {
+                    format!("{package_name}'s {name_to_find} dependency version must be a string")
+                })?)?;
+                let mut experimental = false;
+                if !dep_type.starts_with("dev-dependencies") {
+                    for consumer in
+                        consumers.iter().filter(|consumer| {
+                            dep_type == "workspace.dependencies"
+                                || consumer.manifest_path.as_std_path().canonicalize().is_ok_and(|path| {
+                                    manifest_path.canonicalize().is_ok_and(|manifest| path == manifest)
+                                })
+                        })
+                    {
+                        for edge in consumer.dependencies.iter().filter(|edge| {
+                            edge.kind != cargo_metadata::DependencyKind::Development
+                                && edge.name == package.name.as_str()
+                                && edge.rename.as_deref().unwrap_or(&edge.name) == name_to_find
+                        }) {
+                            experimental |= crate::api::dependency_uses_unstable(consumer, edge, package)?;
+                        }
+                    }
+                }
+                let tilde = version_req.comparators.len() == 1 && version_req.comparators[0].op == semver::Op::Tilde;
+                let exact = version_req.comparators.len() == 1
+                    && version_req.comparators[0].op == semver::Op::Exact
+                    && version_req.comparators[0].minor.is_some()
+                    && version_req.comparators[0].patch.is_some();
+                if !planned && (!experimental || new_version.major < 1) {
+                    continue;
+                }
+                let constrain_minor = experimental
+                    && new_version.major >= 1
+                    && !crate::api::has_parallel_release(package, new_version)
+                    && !exact;
+                let force_update = conservative_pre_release_version_handling
+                        && version::is_pre_release(new_version) // setting the lower bound unnecessarily can be harmful
+                        // don't claim to be conservative if this is necessary anyway
+                        && req_as_version(&version_req).is_some_and(|req_version| !version::rhs_is_breaking_bump_for_lhs(&req_version, new_version))
+                    || (constrain_minor && (!tilde || version_req.comparators[0].minor != Some(new_version.minor)));
+                if !version_req.matches(new_version) || force_update {
+                    if !version_req_unset_or_default(&version_req) && !tilde {
+                        bail!(
+                                "{} has it's {} dependency set to a version requirement with comparator {} - cannot currently handle that.",
+                                package_name,
+                                name_to_find,
+                                current_version_req
+                            );
+                    }
+                    let new_version = format!("{}{new_version}", if tilde || constrain_minor { "~" } else { "^" });
+                    if version_req.to_string() != new_version {
+                        log::trace!(
+                            "Pending '{}' {}manifest {} update: '{} = \"{}\"' (from {})",
+                            package_name,
+                            if force_update { "conservative " } else { "" },
+                            dep_type,
+                            name_to_find,
+                            new_version,
+                            current_version_req
+                        );
+                    }
+                    let value = current_version_req
+                        .as_value_mut()
+                        .expect("version was checked to be a string");
+                    changed |= value.as_str() != Some(new_version.as_str());
+                    let mut new_value = toml_edit::Value::from(new_version.as_str());
+                    new_value.decor_mut().clone_from(value.decor());
+                    *value = new_value;
+                }
+            }
+        }
+    }
+    Ok(changed.then(|| doc.to_string()))
+}
+
+// Originally copied from [cargo release](https://github.com/crate-ci/cargo-release/blob/9633353ad5a57dbdca9a9ed6a70c1cf78fc5a51f/src/cargo.rs#L235:L263).
+// The licenses are compatible.
+// With adjustments.
+pub(super) fn find_dependency_tables(
+    root: &mut toml_edit::Table,
+) -> impl Iterator<Item = (&mut dyn toml_edit::TableLike, Cow<'_, str>)> + '_ {
+    const DEP_TABLES: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+
+    root.iter_mut()
+        .flat_map(|(k, v)| match DEP_TABLES.iter().find(|dtn| *dtn == &k.get()) {
+            Some(dtn) => v
+                .as_table_like_mut()
+                .into_iter()
+                .map(|t| (t, (*dtn).into()))
+                .collect::<Vec<_>>(),
+            None if k == "target" => v
+                .as_table_like_mut()
+                .into_iter()
+                .flat_map(|target| target.iter_mut())
+                .flat_map(|(target, v)| {
+                    let target_name = target.get().to_string();
+                    v.as_table_like_mut().into_iter().flat_map(move |v| {
+                        v.iter_mut().filter_map({
+                            let target_name = target_name.clone();
+                            move |(k, v)| match DEP_TABLES.iter().find(|dtn| *dtn == &k.get()) {
+                                Some(dtn) => v.as_table_like_mut().map({
+                                    let target_name = target_name.clone();
+                                    move |t| (t, format!("{dtn} ({target_name})").into())
+                                }),
+                                None => None,
+                            }
+                        })
+                    })
+                })
+                .collect::<Vec<_>>(),
+            None if k == "workspace" => v
+                .as_table_like_mut()
+                .and_then(|workspace| workspace.get_mut("dependencies"))
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .into_iter()
+                .map(|table| (table, "workspace.dependencies".into()))
+                .collect(),
+            None => Vec::new(),
+        })
+}
+
+fn req_as_version(req: &VersionReq) -> Option<Version> {
+    req.comparators.first().map(|comp| Version {
+        major: comp.major,
+        minor: comp.minor.unwrap_or(0),
+        patch: comp.patch.unwrap_or(0),
+        pre: comp.pre.clone(),
+        build: Default::default(),
+    })
+}
